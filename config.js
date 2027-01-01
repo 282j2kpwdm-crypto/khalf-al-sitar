@@ -1,4 +1,5 @@
-// ضع هنا بيانات مشروعك (Project Settings ثم API). لا تضع مفتاح service_role أبداً
-// emailDomain: الحسابات باسم مستخدم، والبريد داخلي لا يُرسل إليه شيء. قد يرفض Supabase النطاق .invalid
-// فضع نطاقاً تملكه قبل إنشاء أول حساب، ولا تغيّره بعدها وإلا تعذّر دخول الحسابات السابقة.
-window.CONFIG = { url: "PUT_PROJECT_URL", anonKey: "PUT_ANON_KEY", emailDomain: 'players.khalf.invalid' };
+window.CONFIG = {
+  url: "https://tedfklfdlecehvczdgkd.supabase.co",
+  anonKey: "sb_publishable_eVgu75aQW4hn58IpW_nY4A_7bHFvXe0",
+  emailDomain: "players.khalf.invalid"
+};
