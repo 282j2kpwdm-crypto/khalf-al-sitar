@@ -1,9 +1,9 @@
 'use strict';
 // شاشات المباراة. كل الحالة الحقيقية في الخادم، وهنا العرض واختيارات اللاعب قبل الإرسال فقط
-let tab = 'city', inTask = false, walking = null, picks = {}, logKind = 'all', pins = new Set(), seenEv = 0,
+let endShown = false, hasClock = true, tab = 'city', inTask = false, walking = null, picks = {}, logKind = 'all', pins = new Set(), seenEv = 0,
   chosenEv = new Set(), lastMark = null, lastFound = 0, trialOpen = null;
 function resetPlay() { tab = 'city'; inTask = false; walking = null; picks = {}; logKind = 'all'; pins = new Set(); seenEv = 0;
-  chosenEv = new Set(); lastMark = null; lastFound = 0; trialOpen = null; }
+  chosenEv = new Set(); lastMark = null; lastFound = 0; trialOpen = null; endShown = false; Clock.clear(); }
 
 const bname = id => BUILDINGS[id]?.[0] ?? '';
 const option = (value, label) => `<option value="${esc(value)}">${esc(label)}</option>`;
@@ -133,8 +133,8 @@ function secretView(s, others, t) {
 }
 
 // ============ النهاية ============
-async function endView(room, players, me, host, kicks, name) {
-  const [r, catalog] = await Promise.all([rpc('match_results', { p_room: room.id }), rpc('achievements_list')]);
+function endView({ players, me, host, kicks, results: r, catalog }) {
+  const name = u => players.find(p => p.user_id === u)?.display_name ?? 'لاعب';
   const titleOf = n => catalog.find(a => a.name === n)?.title;
   const winner = { citizens: 'فاز المواطنون', traitors: 'فاز الخونة', training: 'انتهى التدريب' }[r.winner] ?? 'انتهت دون فائز محسوم';
   const role = u => r.roles.find(x => x.user_id === u)?.role;
@@ -144,7 +144,9 @@ async function endView(room, players, me, host, kicks, name) {
     ${p.final ? `<p>المهمة النهائية: ${esc(p.final.title)} (${p.final.done ? 'اكتملت' : `${p.final.stages} من 3`})</p>` : ''}
     ${p.achievements.length ? `<p>إنجازات جديدة: ${esc(p.achievements.join('، '))}</p>` : ''}
     ${p.achievements.some(titleOf) ? `<p>ألقاب جديدة: ${esc(p.achievements.map(titleOf).filter(Boolean).join('، '))}</p>` : ''}</li>`;
-  render(`<div class="card"><h2>انتهت المباراة</h2><p class="winner">${winner}</p></div>
+  const won = p => r.winner === 'traitors' ? role(p.user_id) === 'traitor' : r.winner === 'citizens' && role(p.user_id) !== 'traitor';
+  World.set('end', { players: players.filter(p => !p.kicked && !p.is_observer).map(p => ({ key: p.user_id, char: p.character_id, name: p.display_name, win: won(p) })) });
+  render(`${stage()}<div class="card hero-card"><h2>انتهت المباراة</h2><p class="winner">${winner}</p></div>
     <div class="card"><h2>الأدوار والإحصائيات</h2><ul>${r.players.map(who).join('')}</ul></div>
     <div class="card"><h2>المحاكمات</h2>${r.trials.map(t => `<p><b>${esc(name(t.accused))}</b>: ${{ done: t.convicted ? 'خرج' : 'بقي', rejected: 'رُفض الطلب', aborted: 'أُلغيت' }[t.phase] ?? ''}.
       الطلب ${t.approve} مقابل ${t.reject}${t.phase === 'done' ? `، الحكم ${t.guilty} مقابل ${t.innocent}` : ''}</p>`).join('') || '<p class="muted">لا محاكمات</p>'}</div>
@@ -155,63 +157,105 @@ async function endView(room, players, me, host, kicks, name) {
     on('again', () => rpc('new_match', { p_room: roomId }));
     on('back', async () => { if (!me.kicked) await rpc('leave_room', { p_room: roomId }); await home(); });
   }, 'end');
+  if (!endShown && ['citizens', 'traitors'].includes(r.winner)) { endShown = true; celebrate('win'); }
 }
 
 async function walk(id) {
   if (walking) return;
-  walking = id; const room = roomId; refresh();
+  walking = id; const room = roomId; World.walk(id, 2500); draw();
   await new Promise(r => setTimeout(r, 2500));
   if (room !== roomId) return;
   try {
     const found = await rpc('enter_building', { p_room: room, p_building: id });
-    if (found) toast(`وجدت دليلاً في المكان (${found})`);
+    if (found) { toast(`وجدت دليلاً في المكان (${found})`); celebrate('found'); }
     if (tab === 'city') { const now = await rpc('my_tasks', { p_room: room }); inTask = !!now?.puzzle; if (!inTask && !found) toast('لا مهمة لك هنا الآن'); }
   } catch (x) { toast(x.message); }
-  walking = null; refresh();
+  walking = null; await refresh(); World.arrive(); draw();
+}
+World.onPick(id => { if (roomId && !walking) walk(id); });
+
+// العدّاد الرئيسي: بأجزاء الثانية من الخادم، أو بالثواني إن لم يُشغَّل الملف 19 بعد
+async function syncClock(room) {
+  const args = { p_room: room }, t0 = performance.now();
+  if (hasClock) try {
+    const c = await rpc('clock_state', args), rtt = performance.now() - t0;
+    if (room !== roomId || !c) return c;
+    Clock.set('clock', c.left_ms, { run: c.running, rtt, exact: true });
+    if (c.trial_ms == null) Clock.drop('trial'); else Clock.set('trial', c.trial_ms, { run: c.trial_running, rtt, exact: true, el: '#trialClock' });
+    return c;
+  } catch (x) { if (!/clock_state/.test(x.message)) throw x; hasClock = false; }
+  const s = await rpc('time_left', args);
+  return { seconds: s, rtt: performance.now() - t0 };
 }
 
-async function match(room, players, me, host, kicks) {
-  const m = (await rows('matches', 'room_id', room.id))[0];
-  const name = u => players.find(p => p.user_id === u)?.display_name ?? 'لاعب';
-  if (room.status === 'ended') return endView(room, players, me, host, kicks, name);
+// كل ما تحتاجه شاشة المباراة من الخادم، بطلبات متزامنة
+async function matchData({ room, me }) {
   const id = { p_room: room.id };
+  if (room.status === 'ended') {
+    const [results, catalog] = await Promise.all([rpc('match_results', id), rpc('achievements_list')]);
+    return { results, catalog };
+  }
   const playing = !me.is_observer && !me.eliminated;
-  // الطلبات المستقلة تُرسل معاً حتى يبقى التحديث سريعاً على الشبكة الحقيقية
-  const [left, trial, events, marks] = await Promise.all([rpc('time_left', id), rpc('trial_state', id),
-    rows('room_events', 'room_id', room.id), rows('marks', 'room_id', room.id)]);
-  let t = null, bag = [], role = null, head = '', secret = null, note = null, judge = null;
+  const mine = playing ? Promise.all([...['my_role', 'my_evidence', 'my_tasks', 'my_note', 'judge_status', 'my_alerts'].map(fn => rpc(fn, id)),
+    S?.role === 'traitor' ? rpc('traitor_state', id) : null]) : null;
+  const [matches, clock, trial, marks, analyses, own, obs, roles, watch] = await Promise.all([
+    rows('matches', 'room_id', room.id), syncClock(room.id), rpc('trial_state', id), rows('marks', 'room_id', room.id),
+    rpc('analyses', id).catch(() => null), mine,
+    me.is_observer ? rpc('observer_view', id) : null, me.is_observer ? rpc('observer_roles', id) : null,
+    !me.is_observer && me.eliminated && !me.kicked ? rpc('spectator_view', id) : null]);
+  const out = { m: matches[0], trial, marks, analyses, obs, roles, watch, bag: [], t: null, role: null, secret: null, note: null, judge: null, alerts: null };
+  if (own) {
+    const [role, bag, t, note, judge, alerts, secret] = own;
+    Object.assign(out, { role, bag, t, note: note ?? '', judge, alerts, secret: role === 'traitor' ? secret ?? await rpc('traitor_state', id) : null });
+  } else out.bag = (obs ?? watch)?.evidence ?? [];
+  if (room.id !== roomId) return out;
+  timers(out, clock);
+  return out;
+}
+
+// العدّادات تبدأ من لحظة وصول القيمة من الخادم، لا من لحظة الرسم
+function timers({ m, trial, secret, analyses, t }, clock) {
+  const run = !m.host_paused && !trial, rtt = clock?.rtt ?? 0;
+  const put = (k, s, on_ = run, el) => s == null ? Clock.drop(k) : Clock.set(k, s * 1000, { run: on_, el });
+  if (clock && 'seconds' in clock) {
+    Clock.set('clock', clock.seconds * 1000, { run, rtt });
+    put('trial', trial ? trial.seconds : null, !m.host_paused, '#trialClock');
+  }
+  put('mTime', secret?.mission?.seconds);
+  put('impTime', secret?.imp_victim ? secret.imp_seconds : null);
+  put('period', t ? Math.max(0, t.period_ends_at - t.elapsed) : null);
+  for (const x of analyses?.list ?? []) put('an_' + x.id, x.done ? null : x.seconds);
+}
+Clock.zero(() => refresh());
+
+function match(data) {
+  const { room, players, me, host, kicks, events, m, trial, marks, analyses, obs, roles, watch, bag, t, role, note, secret, judge, alerts } = data;
+  const name = u => players.find(p => p.user_id === u)?.display_name ?? 'لاعب';
+  const playing = !me.is_observer && !me.eliminated;
+  let head = '';
   if (me.is_observer) {
-    const roles = await rpc('observer_roles', id), v = await rpc('observer_view', id);
-    bag = v.evidence;
     head = `<div class="card"><h2>لوحة المنظّم</h2><p>القاضي: ${roles.length ? esc(name(roles[0].user_id)) : 'لا يوجد'}</p>
-      <p class="muted">المحاكمات ${v.trials.length}، الأحداث ${v.events.length}. هوية الخونة لا تظهر لك.</p></div>`;
+      <p class="muted">المحاكمات ${obs.trials.length}، الأحداث ${obs.events.length}. هوية الخونة لا تظهر لك.</p></div>`;
   } else if (me.eliminated) {
-    const v = me.kicked ? null : await rpc('spectator_view', id);
-    bag = v?.evidence ?? [];
+    const v = watch;
     head = `<div class="card"><h2>أنت مشاهد</h2><p class="muted">لا تتدخل ولا تخبر اللاعبين بأي معلومة.</p>
       ${v?.host ? '<p class="muted">أنت المضيف: لا تظهر لك الأدوار، ولا يمكنك الطرد.</p>' : ''}
       ${v ? `<p>${v.roles.filter(x => x.role !== 'citizen').map(x => `${roleName[x.role]}: ${esc(name(x.user_id))}`).join('. ')}</p>
       ${v.final_votes.length ? `<p class="muted">التصويت: ${v.final_votes.map(x => `${esc(name(x.user_id))} ${x.guilty ? 'يخرج' : 'يبقى'}`).join('، ')}</p>` : ''}` : ''}</div>`;
   } else {
-    let alerts, myNote;
-    [role, bag, t, myNote, judge, alerts] = await Promise.all(['my_role', 'my_evidence', 'my_tasks', 'my_note', 'judge_status', 'my_alerts'].map(fn => rpc(fn, id)));
-    note = myNote ?? '';
-    secret = role === 'traitor' ? await rpc('traitor_state', id) : null;
     head = `<p class="muted">${m.training ? 'وضع التدريب' : 'دورك: <b>' + (roleName[role] ?? '') + '</b>'}</p>
       ${alerts?.impersonated ? '<div class="card alert"><p><b>أحدهم ينتحل شخصيتك الآن.</b> لا تخبر أحداً.</p></div>' : ''}`;
   }
-  const analyses = tab === 'analysis' ? await rpc('analyses', id) : null;
-  if (room.id !== roomId) return;
-
   // العلامة الغامضة: تظهر 5 ثوانٍ ولا تحجب شيئاً
   const top = marks.reduce((a, x) => Math.max(a, x.id), 0);
-  if (lastMark !== null && top > lastMark) { const el = $('mark'); el.classList.add('on'); clearTimeout(el._h); el._h = setTimeout(() => el.classList.remove('on'), 5000); }
+  if (lastMark !== null && top > lastMark) { const el = $('mark'); el.classList.add('on'); clearTimeout(el._h); el._h = setTimeout(() => el.classList.remove('on'), 5000); celebrate('mark'); }
   lastMark = top;
   if (secret && secret.discovered > lastFound) toast(`اكتُشف أثر من آثارك (${secret.discovered})`);
   lastFound = secret?.discovered ?? lastFound;
   if (trial && trial.id !== trialOpen) { trialOpen = trial.id; inTask = false; tab = 'trial'; }
 
   const paused = m.host_paused, frozen = !!trial || paused;
+  const left = Math.ceil((Clock.left('clock') ?? 0) / 1000);
   if (tab === 'bag') seenEv = bag.length;
   if (tab === 'trial' && !trial) tab = playing ? 'city' : 'players';
   if (tab === 'secret' && !secret) tab = 'city';
@@ -231,8 +275,16 @@ async function match(room, players, me, host, kicks) {
     return '';
   };
   let body = '';
-  if (tab === 'trial') body = trialView(trial, name, playing);
-  else if (tab === 'city') body = paused ? '<div class="card"><p>المهام متوقفة الآن. تعود حين يتحرك المؤقت.</p></div>' : inTask && t?.puzzle ? taskView(t) : cityView(t, !secret);
+  if (tab === 'trial') {
+    const speaker = trial.phase === 'speeches' ? trial.speaker : trial.phase.startsWith('defense') ? trial.accused : null;
+    World.set('court', { accused: trial.accused, speaker, players: players.filter(p => !p.kicked && !p.is_observer && (!p.eliminated || p.user_id === trial.accused)).map(p => ({ key: p.user_id, char: p.character_id, name: p.display_name })) });
+    body = stage('قاعة المحاكمة') + trialView(trial, name, playing);
+  }
+  else if (tab === 'city') {
+    if (paused) body = '<div class="card"><p>المهام متوقفة الآن. تعود حين يتحرك المؤقت.</p></div>';
+    else if (inTask && t?.puzzle) { World.set('in:' + t.here, { char: me.character_id }); body = stage(bname(t.here)) + taskView(t); }
+    else { World.set('city', { char: me.character_id, here: t?.here ?? null, task: t?.building ?? null }); body = stage('المدينة: اسحب للدوران واضغط اسم المبنى') + cityView(t, !secret); }
+  }
   else if (tab === 'bag') body = `<div class="card"><h2>${me.is_observer ? 'أدلة اللاعبين' : playing ? 'حقيبتي' : 'كل الأدلة'} (${bag.length})</h2>
     ${chosenEv.size === 2 ? '<div class="row"><button class="primary" id="analyze">ابدأ التحليل الجماعي</button></div>' : ''}
     ${bag.map(e => evCard(e, e.owner && name(e.owner), bagExtra(e))).join('') || '<p class="muted">لا توجد أدلة بعد. حل الألغاز وزر المباني.</p>'}</div>`;
@@ -250,23 +302,17 @@ async function match(room, players, me, host, kicks) {
     ${body}
     ${host ? `<div class="row"><button id="pause" class="primary">${paused ? 'استئناف' : 'إيقاف مؤقت'}</button></div>` : ''}
     <p class="muted">أبقِ هذه الصفحة ظاهرة: الغياب أكثر من 30 ثانية يخرجك من المباراة.</p>`, () => bindMatch(t, secret, paused), 'match');
-  $('clock').textContent = fmt(left);
-  if ($('trialClock') && trial) $('trialClock').textContent = fmt(trial.seconds);
-  // العدّادات تُكتب بعد الرسم حتى لا يُعاد رسم الصفحة أثناء الكتابة
-  const tick = (el, s) => { if ($(el)) $(el).textContent = fmt(s); };
-  if (secret?.mission) tick('mTime', secret.mission.seconds);
-  if (secret) tick('impTime', secret.imp_seconds);
-  for (const x of analyses?.list ?? []) tick('an_' + x.id, x.seconds);
-  const period = $('period'); if (period && t) period.textContent = fmt(Math.max(0, t.period_ends_at - t.elapsed));
+  // العدّادات يكتبها Clock بعد الرسم، فلا تُعاد صفحة كاملة كل ثانية
+  Clock.paint();
   const f = $('find'); if (f?.value) f.oninput();
 }
 
 function bindMatch(t, secret, paused) {
   const call = (fn, args) => rpc(fn, { p_room: roomId, ...args });
   const each = (attr, fn) => app.querySelectorAll(`[data-${attr}]`).forEach(b => b.onclick = act(() => fn(b.dataset[attr], b)));
-  const now = (attr, fn) => app.querySelectorAll(`[data-${attr}]`).forEach(b => b.onclick = () => { fn(b.dataset[attr], b); refresh(); });
+  const now = (attr, fn) => app.querySelectorAll(`[data-${attr}]`).forEach(b => b.onclick = () => { fn(b.dataset[attr], b); draw(); });
   on('pause', () => call('pause_match', { p_pause: !paused })); bindKicks();
-  now('tab', v => { tab = v; });
+  now('tab', v => { tab = v; refresh(); });
   app.querySelectorAll('[data-b]').forEach(b => b.onclick = () => walk(b.dataset.b));
   app.querySelectorAll('[data-go]').forEach(b => b.onclick = () => walk(b.dataset.go));
   now('log', v => { logKind = v; });
@@ -291,7 +337,7 @@ function bindMatch(t, secret, paused) {
   each('join', v => call('join_analysis', { p_analysis: v }));
   each('again', v => call('reanalyze', { p_analysis: v }));
   each('tamper', (v, b) => call('tamper_analysis', { p_analysis: b.dataset.id, p_action: v }));
-  on('search', async () => toast(await call('investigate') ? 'وجدت أثراً. أُضيف دليل إلى حقيبتك' : 'لم تجد شيئاً هنا'));
+  on('search', async () => { const hit = await call('investigate'); toast(hit ? 'وجدت أثراً. أُضيف دليل إلى حقيبتك' : 'لم تجد شيئاً هنا'); if (hit) celebrate('found'); });
   // الخائن
   on('pickB', () => call('choose_mission_building', { p_building: $('mb').value }));
   on('plant', async () => { await call('plant_fake', { p_building: $('pfb').value, p_target: $('pfw').value }); toast('زُرع الدليل'); });
@@ -300,7 +346,7 @@ function bindMatch(t, secret, paused) {
 
   const f = $('puzzle'); if (!f) return;
   const key = f.dataset.id;
-  on('toCity', () => { inTask = false; });
+  on('toCity', () => { inTask = false; draw(); });
   on('hint', () => call('use_hint'));
   f.onsubmit = act(async () => {
     const answer = answerOf(key), kind = f.closest('[data-secret]')?.dataset.secret;
@@ -309,6 +355,7 @@ function bindMatch(t, secret, paused) {
     clearAnswer(key);
     if (!ok) return toast('جواب غير صحيح. حاول مرة أخرى');
     if (!kind) inTask = false;
+    celebrate('solved');
     toast(kind === 'mission' ? 'تمت المهمة. وصلتك بطاقة' : kind === 'final' ? 'تمت المرحلة' : 'أحسنت. أُضيف دليل إلى حقيبتك');
   });
 }

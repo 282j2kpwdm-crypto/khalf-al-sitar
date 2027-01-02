@@ -11,8 +11,20 @@ const $ = id => document.getElementById(id);
 function toast(m) { const t = $('toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 4000); }
 async function rpc(name, args) { const { data, error } = await sb.rpc(name, args); if (error) throw new Error(error.message); return data; }
 async function rows(table, col, val) { const q = sb.from(table).select('*'); const { data, error } = await (col ? q.eq(col, val) : q); if (error) throw new Error(error.message); return data; }
-const act = fn => async e => { e?.preventDefault(); if (busy) return; busy = true;
-  try { await fn(e); } catch (x) { toast(x.message); } finally { busy = false; } if (roomId) refresh(); };
+// الزر يستجيب فوراً ويبقى «قيد التنفيذ» حتى تتحدث الشاشة، فلا يُنفَّذ الطلب مرتين
+const pending = new Set();
+const keyOf = el => el?.tagName !== 'BUTTON' ? null : el.id ? '#' + CSS.escape(el.id)
+  : [...el.attributes].filter(x => x.name.startsWith('data-')).map(x => `[${x.name}="${CSS.escape(x.value)}"]`).join('') || null;
+const markPending = on_ => { for (const k of pending) { const el = app.querySelector('button' + k); el?.classList.toggle('pending', on_); el?.setAttribute('aria-busy', on_); } };
+const act = fn => async e => { e?.preventDefault?.(); const k = keyOf(e?.submitter ?? e?.currentTarget);
+  if (busy || (k && pending.has(k))) return; busy = true;
+  if (k) { pending.add(k); markPending(true); }
+  try {
+    try { await fn(e); } catch (x) { toast(x.message); } finally { busy = false; }
+    if (roomId) await refresh();
+  } finally { if (k) { markPending(false); pending.delete(k); } } };
+// إطار المشهد ثلاثي الأبعاد داخل الشاشة
+const stage = (tag = '') => World.ok ? `<div class="stage" data-stage>${tag ? `<span class="stage-tag">${tag}</span>` : ''}</div>` : '';
 // يعيد الرسم فقط عند تغيّر المحتوى، حتى لا يضيع ما يكتبه اللاعب
 function render(html, bind, area = 'menu') {
   document.body.dataset.area = area;
@@ -22,7 +34,10 @@ function render(html, bind, area = 'menu') {
   const chosen = [...app.querySelectorAll('select[id]')].filter(s => !s.selectedOptions[0]?.defaultSelected && s.selectedIndex > 0).map(s => [s.id, s.value]);
   const focus = document.activeElement?.id;
   app.classList.toggle('calm', area === 'match' || area === 'lobby' || !prefs.motion);
-  shown = html; app.innerHTML = html; bind?.();
+  shown = html; app.innerHTML = html; bind?.(); markPending(true);
+  const frame = app.querySelector('[data-stage]');
+  if (!frame && area !== 'match') World.set('menu');
+  World.mount(frame); World.still(!frame && area === 'match');
   for (const [id, v] of typed) if ($(id)) $(id).value = v;
   for (const [id, v] of chosen) if ($(id) && [...$(id).options].some(o => o.value === v)) $(id).value = v;
   if (focus) $(focus)?.focus();
@@ -117,7 +132,7 @@ async function characterScreen(next) {
   let chosen = me_.char;
   page('الشخصية', `<form class="card" id="idf"><label for="name">اسمك في اللعبة</label><input id="name" minlength="2" maxlength="16" required value="${esc(me_.name)}">
     <h3>شخصيتك</h3><div class="chars">${chars.map(c => `<button type="button" data-char="${esc(c.id)}" class="${c.id === chosen ? 'on' : ''}">${avatar(c.id)}<span>${esc(c.name_ar)}</span></button>`).join('')}</div>
-    <p class="muted">صور الشخصيات مؤقتة إلى أن تُضاف النماذج ثلاثية الأبعاد.</p>
+    <p class="muted">تظهر شخصيتك بهيئتها ثلاثية الأبعاد في المدينة والمحاكمة.</p>
     <div class="row"><button class="primary" id="saveId">حفظ</button></div></form>`, () => {
     app.querySelectorAll('[data-char]').forEach(b => b.onclick = () => { chosen = b.dataset.char; app.querySelectorAll('[data-char]').forEach(x => x.classList.toggle('on', x === b)); });
     $('idf').onsubmit = act(async () => { Object.assign(me_, { name: $('name').value.trim(), char: chosen }); save('me', me_); await (next ?? home)(); });
@@ -188,9 +203,9 @@ function settingsScreen() {
   const box = (k, label) => `<li><span class="name">${label}</span><input type="checkbox" id="s_${k}" ${prefs[k] ? 'checked' : ''}></li>`;
   page('الإعدادات', `<div class="card"><ul>${box('sound', 'المؤثرات الصوتية')}${box('vibrate', 'الاهتزاز عند دورك (لا يعمل على الآيفون)')}${box('motion', 'الحركات والانتقالات')}</ul>
     <label for="s_quality">جودة الرسوم</label><select id="s_quality">${[['auto', 'تلقائية'], ['high', 'عالية'], ['low', 'منخفضة']].map(([v, t]) => `<option value="${v}" ${prefs.quality === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
-    <p class="muted">ملفات الأصوات لم تُضف بعد، وجودة الرسوم تخص المدينة ثلاثية الأبعاد القادمة.</p></div>`, () => {
-    for (const k of ['sound', 'vibrate', 'motion']) $('s_' + k).onchange = () => { prefs[k] = $('s_' + k).checked; save('prefs', prefs); };
-    $('s_quality').onchange = () => { prefs.quality = $('s_quality').value; save('prefs', prefs); };
+    <p class="muted">ملفات الأصوات لم تُضف بعد. «تلقائية» تخفف المؤثرات وحدها إن ثقل الجهاز، و«منخفضة» توفر البطارية.</p></div>`, () => {
+    for (const k of ['sound', 'vibrate', 'motion']) $('s_' + k).onchange = () => { prefs[k] = $('s_' + k).checked; save('prefs', prefs); World.settings(prefs.quality, prefs.motion); };
+    $('s_quality').onchange = () => { prefs.quality = $('s_quality').value; save('prefs', prefs); World.settings(prefs.quality, prefs.motion); };
   });
 }
 
@@ -227,27 +242,37 @@ function watch(id) {
       () => { clearTimeout(soon); soon = setTimeout(refresh, 250); });
   channel.subscribe();
 }
-function enter(id) { resetPlay(); roomId = id; store.set(id); shown = ''; clearInterval(timer); timer = setInterval(() => refreshing || refresh(), 3000); watch(id); refresh(); }
+function enter(id) { resetPlay(); roomId = id; S = null; store.set(id); shown = ''; clearInterval(timer); timer = setInterval(() => running || refresh(), 3000); watch(id); refresh(); }
 
-let refreshing = false, again = false;
-async function refresh() {
-  if (!roomId) return;
-  if (refreshing) { again = true; return; }   // تغيّر شيء أثناء الجلب: نعيده بعد الانتهاء
-  refreshing = true; again = false; const id = roomId;
+// الجلب منفصل عن الرسم: التنقل بين التبويبات يرسم فوراً من آخر حالة، والخادم يُسأل في الخلفية
+let S = null, running = null, queued = null;
+// تعيد وعداً ينتهي بعد جلبٍ بدأ بعد هذا النداء
+function refresh() {
+  if (!roomId) return Promise.resolve();
+  if (!running) return running = fetchState().finally(() => { running = null; });
+  return queued ??= running.then(() => { queued = null; return refresh(); });
+}
+async function fetchState() {
+  const id = roomId;
   try {
     try { await rpc('heartbeat', { p_room: id }); } catch (x) { if (!/لست في هذه الغرفة/.test(x.message)) throw x; }
-    const room = (await rows('rooms', 'id', id))[0];
+    const [found, players, kicks, events] = await Promise.all([rows('rooms', 'id', id), rows('room_players', 'room_id', id), rows('kicks', 'room_id', id), rows('room_events', 'room_id', id)]);
+    const room = found[0];
     if (!room) return await removed(id);
-    const players = await rows('room_players', 'room_id', id);
     players.sort((a, b) => a.joined_at.localeCompare(b.joined_at));
-    const kicks = await rows('kicks', 'room_id', id);
-    await notices(id, players);
     if (id !== roomId) return;
+    notices(events, players);
     const me = players.find(p => p.user_id === uid);
-    const host = room.host_id === uid;
-    if (room.status === 'lobby') lobby(room, players, me, host, kicks);
-    else await match(room, players, me, host, kicks);
-  } catch (x) { toast(x.message); } finally { refreshing = false; if (again) refresh(); }
+    const next = { room, players, kicks, events, me, host: room.host_id === uid };
+    if (room.status !== 'lobby') Object.assign(next, await matchData(next));
+    if (id !== roomId) return;
+    S = next; draw();
+  } catch (x) { toast(x.message); }
+}
+function draw() {
+  if (!roomId || !S) return;
+  if (S.room.status === 'lobby') lobby(S); else if (S.room.status === 'ended') endView(S); else match(S);
+  Clock.paint();
 }
 
 async function removed(id) {
@@ -258,11 +283,11 @@ async function removed(id) {
     <div class="row"><button id="back" class="primary">القائمة</button></div></div>`, () => on('back', home));
 }
 
-async function notices(id, players) {
-  const ev = (await rows('room_events', 'room_id', id)).sort((a, b) => a.id - b.id);
+function notices(events, players) {
+  const ev = [...events].sort((a, b) => a.id - b.id);
   const name = u => players.find(p => p.user_id === u)?.display_name ?? 'لاعب';
   if (lastEvent !== null) for (const e of ev.filter(e => e.id > lastEvent))
-    if (e.kind === 'host_changed') toast(`المضيف الآن: ${name(e.user_id)}`); else if (e.kind === 'player_out') toast(`خرج من المباراة: ${name(e.user_id)}`);
+    if (e.kind === 'host_changed') toast(`المضيف الآن: ${name(e.user_id)}`); else if (e.kind === 'player_out') { toast(`خرج من المباراة: ${name(e.user_id)}`); celebrate('out'); }
   lastEvent = ev.at(-1)?.id ?? 0;
 }
 
@@ -281,9 +306,10 @@ function bindKicks() { app.querySelectorAll('[data-kick]').forEach(b => b.onclic
   const reason = await askReason(); if (reason) await rpc('set_kick_reason', { p_room: roomId, p_target: target, p_reason: reason });
 })); }
 
-function lobby(room, players, me, host, kicks) {
+function lobby({ room, players, me, host, kicks }) {
   resetPlay();
-  render(`<div class="card"><h2>${esc(room.name)}</h2><p class="muted">رمز الغرفة</p><div class="code">${esc(room.code)}</div></div>
+  World.set('lobby', { players: players.filter(p => !p.kicked && !p.is_observer).map(p => ({ key: p.user_id, char: p.character_id, name: p.display_name })) });
+  render(`${stage('الساحة')}<div class="card"><h2>${esc(room.name)}</h2><p class="muted">رمز الغرفة</p><div class="code">${esc(room.code)}</div></div>
     <div class="card"><h2>الحاضرون ${players.filter(p => !p.kicked && !p.is_observer).length} من ${room.max_players}</h2>${playerList(room, players, host)}</div>${kickList(kicks)}
     ${host ? `<div class="card"><h2>إعدادات المباراة</h2>
       <label for="rname">اسم الغرفة</label><input id="rname" maxlength="30" value="${esc(room.name)}">
@@ -319,3 +345,12 @@ const roleName = { citizen: 'مواطن', traitor: 'خائن', judge: 'القا�
 const kindName = { document: 'مستند', image: 'صورة', recording: 'تسجيل' };
 const tierName = { common: 'عادي', important: 'مهم', rare: 'نادر' };
 
+
+// مؤثر بصري لحدث ظاهر للاعب أصلاً: في المشهد وعلى الشاشة
+function celebrate(kind) {
+  World.fx(kind);
+  if (!prefs.motion) return;
+  const b = document.body; delete b.dataset.fx; void b.offsetWidth; b.dataset.fx = kind; clearTimeout(b._fx); b._fx = setTimeout(() => delete b.dataset.fx, 1200);
+}
+World.settings(prefs.quality, prefs.motion);
+addEventListener('touchstart', () => {}, { passive: true });   // يفعّل حالة الضغط على الآيفون
